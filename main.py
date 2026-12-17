@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 import pdfplumber
 from PIL import Image
 import re
@@ -251,6 +251,39 @@ def extract_kardia_pdf(file) -> dict | None:
 # ─────────────────────────────────────────────
 #  IMAGE EXTRACTION  – Fitdays scale via Claude Vision
 # ─────────────────────────────────────────────
+WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+def fitdays_measured_datetime(data: dict) -> tuple[str, str]:
+    """Work out the weigh-in date from a Fitdays screenshot.
+    New layout: header date = when the report was shared; the line under the
+    weight shows the weigh-in as a weekday + time (e.g. "Tue 09:50").
+    The weigh-in is the latest date on or before the report date with that weekday.
+    Old layout: falls back to the single "date" field."""
+    def parse(s):
+        try:
+            return datetime.strptime(str(s)[:10], "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            return None
+
+    report = parse(data.get("report_date")) or parse(data.get("date")) \
+             or datetime.now().date()
+    day    = str(data.get("measured_day") or "").strip().lower()
+
+    measured = parse(day)
+    if measured is None:
+        if day.startswith("yesterday"):
+            measured = report - timedelta(days=1)
+        elif day[:3] in WEEKDAYS:
+            back     = (report.weekday() - WEEKDAYS.index(day[:3])) % 7
+            measured = report - timedelta(days=back)
+        else:  # "Today", blank, or old layout
+            measured = report
+
+    time_str = str(data.get("measured_time") or "")
+    if not re.fullmatch(r"\d{1,2}:\d{2}", time_str):
+        time_str = "00:00"
+    return measured.strftime("%Y-%m-%d"), time_str.zfill(5)
+
 def extract_fitdays_image(file) -> dict | None:
     try:
         # Read and encode image as base64
@@ -270,8 +303,17 @@ def extract_fitdays_image(file) -> dict | None:
 
         prompt = """This is a screenshot from the Fitdays body composition scale app.
 Extract ALL of the following values exactly as shown. Return ONLY a JSON object with these keys
-(use null if a value is not visible):
-date (YYYY-MM-DD format, parsed from the timestamp shown),
+(use null if a value is not visible). Some labels may be cut short with "..." (e.g. "Skeletal Mu...",
+"Fat-free Bod...", "Subcutaneo...", "Ideal Body ...") – match them to the keys below.
+
+Dates – the screenshot can show two different times:
+- report_date: the date in the page header (e.g. "Dec.17,2026 23:11"), as YYYY-MM-DD. This is when
+  the report was shared, NOT when the person was weighed.
+- measured_day: the text shown just under the big weight number (e.g. "Tue 09:50" → "Tue",
+  or "Today", "Yesterday", or a full date as YYYY-MM-DD if one is shown there).
+- measured_time: the time shown just under the big weight number, as HH:MM (24-hour).
+
+Measurement keys:
 weight_kg, bmi, body_fat_pct, fat_mass_kg, fat_free_weight_kg,
 heart_rate_scale_bpm, cardiac_index,
 muscle_mass_kg, muscle_rate_pct, skeletal_muscle_pct,
@@ -314,12 +356,8 @@ Return only the JSON object, no explanation, no markdown."""
         raw_text = re.sub(r"^```json\s*|```$", "", raw_text.strip(), flags=re.MULTILINE).strip()
         data     = json.loads(raw_text)
 
-        # Parse date
-        date_str = data.get("date") or datetime.now().strftime("%Y-%m-%d")
-        try:
-            date_str = datetime.strptime(date_str, "%Y-%m-%d").strftime("%Y-%m-%d")
-        except ValueError:
-            date_str = datetime.now().strftime("%Y-%m-%d")
+        # Parse date – use the weigh-in day, not the date the report was shared
+        date_str, time_str = fitdays_measured_datetime(data)
 
         # Auto-status using our benchmarks
         visceral = data.get("visceral_fat")
@@ -331,7 +369,7 @@ Return only the JSON object, no explanation, no markdown."""
                   "🟡 Caution"   if any("🟡" in s for s in status_parts) else "✅ Good"
 
         return {
-            "datetime":             date_str + " 00:00",
+            "datetime":             f"{date_str} {time_str}",
             "date":                 date_str,
             "source":               "fitdays_image",
             "weight_kg":            data.get("weight_kg"),
